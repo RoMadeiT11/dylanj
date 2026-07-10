@@ -127,6 +127,18 @@ export async function runMigrations() {
     );
   `;
 
+  // Password reset tokens table
+  await db`
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      token VARCHAR(64) PRIMARY KEY,
+      email VARCHAR(255) NOT NULL,
+      user_type VARCHAR(10) NOT NULL CHECK (user_type IN ('artist', 'fan')),
+      expires_at TIMESTAMPTZ NOT NULL,
+      used BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `;
+
   // Indexes for performance
   await db`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);`;
   await db`CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at);`;

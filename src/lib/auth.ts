@@ -224,3 +224,149 @@ export const logout = createServerFn({ method: "POST" })
   .handler(async () => {
     return { cookie: clearSessionCookie() };
   });
+
+// ─── Password Reset ───
+
+export const requestPasswordReset = createServerFn({ method: "POST" })
+  .validator((input: { email: string }) => input)
+  .handler(async ({ data }) => {
+    if (!dbAvailable()) {
+      return { error: "Database not connected — check back soon." };
+    }
+
+    const { email } = data;
+    if (!email) {
+      return { error: "Email is required." };
+    }
+
+    try {
+      const db = sql();
+
+      // Check if email exists in either artists or fans
+      const [artist] = await db`SELECT id FROM artists WHERE email = ${email}`;
+      const [fan] = await db`SELECT id FROM fans WHERE email = ${email}`;
+
+      // If no account found, still return success (security best practice)
+      if (!artist && !fan) {
+        return { success: true };
+      }
+
+      const userType = artist ? ("artist" as const) : ("fan" as const);
+
+      // Generate a secure token
+      const { randomBytes } = await import("node:crypto");
+      const rawToken = randomBytes(32);
+      const token = Array.from(rawToken)
+        .map((b: number) => b.toString(16).padStart(2, "0"))
+        .join("");
+
+      // Token expires in 1 hour
+      const expiresAt = new Date(Date.now() + 3600000).toISOString();
+
+      await db`
+        INSERT INTO password_reset_tokens (token, email, user_type, expires_at)
+        VALUES (${token}, ${email}, ${userType}, ${expiresAt})
+      `;
+
+      return { success: true };
+    } catch (err) {
+      return { error: "Something went wrong. Please try again." };
+    }
+  });
+
+export const validateResetToken = createServerFn({ method: "GET" })
+  .validator((input: { token: string }) => input)
+  .handler(async ({ data }) => {
+    if (!dbAvailable()) {
+      return { valid: false };
+    }
+
+    const { token } = data;
+    if (!token) {
+      return { valid: false };
+    }
+
+    try {
+      const db = sql();
+      const [row] = await db`
+        SELECT email, user_type, expires_at, used
+        FROM password_reset_tokens
+        WHERE token = ${token}
+      `;
+
+      if (!row) {
+        return { valid: false };
+      }
+
+      if (row.used) {
+        return { valid: false, reason: "Token has already been used." };
+      }
+
+      if (new Date(row.expires_at) < new Date()) {
+        return { valid: false, reason: "Token has expired." };
+      }
+
+      return { valid: true, email: row.email, userType: row.user_type };
+    } catch {
+      return { valid: false };
+    }
+  });
+
+export const resetPassword = createServerFn({ method: "POST" })
+  .validator((input: { token: string; password: string }) => input)
+  .handler(async ({ data }) => {
+    if (!dbAvailable()) {
+      return { error: "Database not connected — check back soon." };
+    }
+
+    const { token, password } = data;
+
+    if (!token || !password) {
+      return { error: "Token and password are required." };
+    }
+
+    if (password.length < 8) {
+      return { error: "Password must be at least 8 characters." };
+    }
+
+    try {
+      const db = sql();
+
+      // Validate the token
+      const [row] = await db`
+        SELECT email, user_type, expires_at, used
+        FROM password_reset_tokens
+        WHERE token = ${token}
+      `;
+
+      if (!row) {
+        return { error: "Invalid reset token." };
+      }
+
+      if (row.used) {
+        return { error: "This reset link has already been used." };
+      }
+
+      if (new Date(row.expires_at) < new Date()) {
+        return { error: "This reset link has expired. Please request a new one." };
+      }
+
+      // Hash the new password
+      const pwHash = await hashPassword(password);
+
+      // Update the password in the appropriate table
+      const table = row.user_type === "artist" ? "artists" : "fans";
+      await db`
+        UPDATE ${db(table)} SET password_hash = ${pwHash} WHERE email = ${row.email}
+      `;
+
+      // Mark token as used
+      await db`
+        UPDATE password_reset_tokens SET used = TRUE WHERE token = ${token}
+      `;
+
+      return { success: true };
+    } catch (err) {
+      return { error: "Something went wrong. Please try again." };
+    }
+  });
